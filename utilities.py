@@ -44,6 +44,27 @@ def get_setting(name):
     return getattr(config, name, "") if config else ""
 
 
+def normalize_phone(number):
+    """Gawing 09XXXXXXXXX ang kahit anong anyo ng PH number (+639..., 639..., 9...)."""
+    digits = re.sub(r"\D", "", str(number or ""))
+    if len(digits) == 12 and digits.startswith("639"):
+        return "0" + digits[2:]
+    if len(digits) == 10 and digits.startswith("9"):
+        return "0" + digits
+    return digits or str(number or "")
+
+
+def _local_time(value):
+    """ISO time ng TextBee (UTC) -> oras sa computer mo, 'YYYY-MM-DD HH:MM'."""
+    try:
+        moment = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        if moment.tzinfo:
+            moment = moment.astimezone()
+        return moment.strftime("%Y-%m-%d %H:%M")
+    except ValueError:
+        return datetime.now().strftime("%Y-%m-%d %H:%M")
+
+
 class UtilitiesSystem:
     def __init__(self):
         self._init_tables()
@@ -63,6 +84,14 @@ class UtilitiesSystem:
                 created_at TEXT
             )
         """)
+        # external_id = ID ng message sa TextBee (para hindi madoble ang replies)
+        columns = [row[1] for row in conn.execute("PRAGMA table_info(sms_log)")]
+        if "external_id" not in columns:
+            conn.execute("ALTER TABLE sms_log ADD COLUMN external_id TEXT")
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_sms_external ON sms_log(external_id) "
+            "WHERE external_id IS NOT NULL"
+        )
         conn.execute("""
             CREATE TABLE IF NOT EXISTS fake_data (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -257,14 +286,94 @@ class UtilitiesSystem:
     def replySMS(self, phone, message):
         return self.sendSMS(phone, message, direction="Reply")
 
-    def _log_sms(self, direction, phone, message):
+    def _log_sms(self, direction, phone, message, created_at=None, external_id=None):
         conn = self._connect()
-        conn.execute(
-            "INSERT INTO sms_log (direction, number, message, created_at) VALUES (?, ?, ?, ?)",
-            (direction, phone, message, datetime.now().strftime("%Y-%m-%d %H:%M")),
+        cursor = conn.execute(
+            "INSERT OR IGNORE INTO sms_log (direction, number, message, created_at, external_id) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (direction, normalize_phone(phone), message,
+             created_at or datetime.now().strftime("%Y-%m-%d %H:%M"), external_id),
         )
         conn.commit()
+        added = cursor.rowcount
         conn.close()
+        return added
+
+    def supportsReplies(self):
+        """Ang pagtanggap ng replies ay gumagana lang sa TextBee."""
+        return (get_setting("SMS_PROVIDER") or "").lower() == "textbee"
+
+    def syncReceivedSMS(self):
+        """Kunin ang mga natanggap na SMS mula sa TextBee at i-save sa sms_log.
+        Ibinabalik ang bilang ng BAGONG messages."""
+        if not self.supportsReplies():
+            return 0
+        api_key = get_setting("TEXTBEE_API_KEY")
+        if not api_key:
+            raise RuntimeError("TextBee key is not set in config.py (TEXTBEE_API_KEY)")
+        device_id = get_setting("TEXTBEE_DEVICE_ID")
+
+        new_count = 0
+        page = 1
+        while page <= 5:  # hanggang 500 pinakabagong received messages
+            query = {"direction": "received", "limit": 100, "page": page}
+            if device_id:
+                query["deviceIds"] = device_id
+            request = urllib.request.Request(
+                "https://api.textbee.dev/api/v1/gateway/messages?" + urllib.parse.urlencode(query),
+                headers={"x-api-key": api_key, "User-Agent": "Mozilla/5.0"},
+            )
+            try:
+                with urllib.request.urlopen(request, timeout=15) as response:
+                    payload = json.loads(response.read().decode())
+            except urllib.error.HTTPError as e:
+                server_reply = e.read().decode("utf-8", errors="replace")
+                raise RuntimeError(f"TextBee HTTP {e.code}: {server_reply}")
+
+            items = payload.get("data", []) if isinstance(payload, dict) else payload
+            for item in items or []:
+                number = item.get("sender") or item.get("contactNumber")
+                text = item.get("message")
+                if not number or not text:
+                    continue
+                when = _local_time(item.get("receivedAt") or item.get("createdAt"))
+                new_count += self._log_sms("Received", number, text, when, "textbee:" + str(item.get("_id")))
+
+            meta = payload.get("meta", {}) if isinstance(payload, dict) else {}
+            if not items or page >= (meta.get("totalPages") or 1):
+                break
+            page += 1
+        return new_count
+
+    def getConversations(self):
+        """Isang row bawat number: (number, last_message, last_time, received_count, last_direction),
+        pinakabagong usapan muna."""
+        conn = self._connect()
+        rows = conn.execute(
+            "SELECT direction, number, message, created_at FROM sms_log ORDER BY created_at, id"
+        ).fetchall()
+        conn.close()
+
+        chats = {}
+        for order, (direction, number, message, created_at) in enumerate(rows):
+            key = normalize_phone(number)
+            chat = chats.setdefault(key, {"received": 0})
+            chat.update(message=message, time=created_at, direction=direction, order=order)
+            if direction == "Received":
+                chat["received"] += 1
+
+        ordered = sorted(chats.items(), key=lambda item: item[1]["order"], reverse=True)
+        return [(key, c["message"], c["time"], c["received"], c["direction"]) for key, c in ordered]
+
+    def getConversation(self, number):
+        """Lahat ng messages sa isang number, pinakaluma muna: [(direction, message, time)]."""
+        key = normalize_phone(number)
+        conn = self._connect()
+        rows = conn.execute(
+            "SELECT direction, number, message, created_at FROM sms_log ORDER BY created_at, id"
+        ).fetchall()
+        conn.close()
+        return [(d, m, t) for d, n, m, t in rows if normalize_phone(n) == key]
 
     def getSmsLog(self):
         """Ibinabalik ang (id, direction, number, message, created_at), pinakabago muna."""

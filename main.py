@@ -3,7 +3,9 @@ import hashlib
 import hmac
 import os
 import re
+import threading
 import webbrowser
+from datetime import datetime
 import tkinter as tk
 from tkinter import messagebox, simpledialog, filedialog
 
@@ -107,11 +109,19 @@ def open_url_dialog(parent):
     tk.Button(row, text="Copy", width=12, command=copy_link).pack(side="left", padx=4)
 
 
-#3B.2 SMS (Send at Reply)
+#3B.2 SMS (Send, Reply at Conversations)
+SMS_REFRESH_MS = 15000  # tingnan ang bagong replies kada 15 segundo
+
+
 def open_sms_dialog(parent):
     win = tk.Toplevel(parent)
     win.title("SMS")
-    win.geometry("520x480")
+    win.geometry("540x580")
+
+    state = {"alive": True, "syncing": False, "timer": None, "baseline": False}
+    seen = {}          # number -> bilang ng natanggap na messages na nabasa na
+    chat_windows = {}  # number -> (window, render_function)
+    rows = []          # laman ng conversation list
 
     tk.Label(win, text="SMS", font=("Arial", 13, "bold")).pack(pady=8)
 
@@ -126,53 +136,237 @@ def open_sms_dialog(parent):
     message_entry = tk.Entry(send_frame, width=55)
     message_entry.pack(pady=3)
 
-    history_frame = tk.LabelFrame(win, text="Messages (select one to reply)", padx=10, pady=8)
-    history_frame.pack(fill="both", expand=True, padx=15, pady=5)
+    tk.Button(send_frame, text="Send", width=12, command=lambda: send_sms()).pack(pady=5)
 
-    history_list = tk.Listbox(history_frame, width=70, height=8)
-    history_list.pack(fill="both", expand=True)
+    list_frame = tk.LabelFrame(win, text="Conversations (click = preview, double-click = open chat)", padx=10, pady=8)
+    list_frame.pack(fill="both", expand=True, padx=15, pady=5)
 
-    rows = []
+    list_scroll = tk.Scrollbar(list_frame)
+    list_scroll.pack(side="right", fill="y")
+    conv_list = tk.Listbox(list_frame, width=70, height=9, activestyle="none", exportselection=False,
+                           yscrollcommand=list_scroll.set)
+    conv_list.pack(side="left", fill="both", expand=True)
+    list_scroll.config(command=conv_list.yview)
 
-    def refresh():
-        rows[:] = util.getSmsLog()
-        history_list.delete(0, tk.END)
-        for row in rows:
-            history_list.insert(tk.END, "[" + row[4] + "] " + row[1] + " " + row[2] + ": " + row[3])
+    preview_frame = tk.LabelFrame(win, text="Preview", padx=10, pady=6)
+    preview_frame.pack(fill="x", padx=15, pady=5)
+    preview_box = tk.Text(preview_frame, width=60, height=5, wrap="word", state="disabled", bg="#f7f7f7")
+    preview_box.pack(fill="x")
 
+    bottom = tk.Frame(win)
+    bottom.pack(fill="x", padx=15, pady=(0, 8))
+    tk.Button(bottom, text="Check for Replies", width=16, command=lambda: start_sync(True)).pack(side="left")
+    status_label = tk.Label(bottom, text="", fg="gray")
+    status_label.pack(side="left", padx=10)
+
+    # ---------- Conversation list ----------
+    def selected_number():
+        selected = conv_list.curselection()
+        if selected and selected[0] < len(rows):
+            return rows[selected[0]][0]
+        return None
+
+    def refresh_list():
+        current = selected_number()
+        chats = util.getConversations()
+        if not state["baseline"]:
+            # Ang mga reply na dumating bago buksan ang window ay hindi "new";
+            # ang mga papasok pagkatapos nito ay lalagyan ng bullet.
+            state["baseline"] = True
+            for chat in chats:
+                seen[chat[0]] = chat[3]
+        rows[:] = chats
+        conv_list.delete(0, tk.END)
+        for number, last_message, last_time, received, last_direction in chats:
+            marker = "\u25cf " if received > seen.get(number, 0) else "    "
+            preview = last_message.replace("\n", " ")
+            if last_direction != "Received":
+                preview = "You: " + preview
+            if len(preview) > 38:
+                preview = preview[:35] + "..."
+            conv_list.insert(tk.END, marker + number + "   " + preview + "   [" + last_time + "]")
+        for index, chat in enumerate(chats):
+            if chat[0] == current:  # panatilihin ang napili kahit mag-refresh
+                conv_list.selection_set(index)
+        show_preview()
+
+    def show_preview(event=None):
+        """1 click: ipakita lang ang huling 3 messages. Hindi pa binubuksan ang chat."""
+        number = selected_number()
+        preview_box.config(state="normal")
+        preview_box.delete("1.0", tk.END)
+        if number:
+            for direction, message, sent_at in util.getConversation(number)[-3:]:
+                who = "You" if direction != "Received" else number
+                preview_box.insert(tk.END, who + " (" + sent_at + "): " + message + "\n")
+        else:
+            preview_box.insert(tk.END, "Click a conversation to preview it. Double-click to open the chat.")
+        preview_box.config(state="disabled")
+
+    def refresh_open_chats():
+        for window, render in list(chat_windows.values()):
+            if window.winfo_exists():
+                render()
+
+    def on_list_double_click(event):
+        index = conv_list.nearest(event.y)
+        box_area = conv_list.bbox(index)  # huwag buksan kung walang item sa pinag-doubleclick-an
+        if index >= len(rows) or not box_area or not (box_area[1] <= event.y <= box_area[1] + box_area[3]):
+            return
+        open_conversation(rows[index][0])
+
+    conv_list.bind("<<ListboxSelect>>", show_preview)
+    conv_list.bind("<Double-Button-1>", on_list_double_click)
+
+    # ---------- Conversation window ----------
+    def open_conversation(number):
+        existing = chat_windows.get(number)
+        if existing and existing[0].winfo_exists():
+            existing[0].lift()
+            existing[0].focus_force()
+            return
+
+        chat = tk.Toplevel(win)
+        chat.title("Conversation - " + number)
+        chat.geometry("440x540")
+
+        tk.Label(chat, text=number, font=("Arial", 12, "bold")).pack(pady=6)
+
+        box_frame = tk.Frame(chat)
+        box_frame.pack(fill="both", expand=True, padx=10)
+        box_scroll = tk.Scrollbar(box_frame)
+        box_scroll.pack(side="right", fill="y")
+        box = tk.Text(box_frame, wrap="word", state="disabled", bg="white", padx=8, pady=8,
+                      yscrollcommand=box_scroll.set)
+        box.pack(side="left", fill="both", expand=True)
+        box_scroll.config(command=box.yview)
+
+        box.tag_configure("me", justify="right", background="#d6eaff",
+                          lmargin1=60, lmargin2=60, rmargin=6, spacing1=6)
+        box.tag_configure("them", justify="left", background="#eeeeee",
+                          lmargin1=6, lmargin2=6, rmargin=60, spacing1=6)
+        box.tag_configure("me_time", justify="right", foreground="gray",
+                          font=("Arial", 8), rmargin=6)
+        box.tag_configure("them_time", justify="left", foreground="gray",
+                          font=("Arial", 8), lmargin1=6, lmargin2=6)
+
+        def render():
+            items = util.getConversation(number)
+            seen[number] = sum(1 for item in items if item[0] == "Received")
+            box.config(state="normal")
+            box.delete("1.0", tk.END)
+            if not items:
+                box.insert(tk.END, "No messages yet.")
+            for direction, message, sent_at in items:
+                mine = direction != "Received"
+                box.insert(tk.END, " " + message + " \n", "me" if mine else "them")
+                box.insert(tk.END, ("You" if mine else number) + " - " + sent_at + "\n",
+                           "me_time" if mine else "them_time")
+            box.config(state="disabled")
+            box.see(tk.END)
+
+        reply_row = tk.Frame(chat)
+        reply_row.pack(fill="x", padx=10, pady=8)
+        reply_entry = tk.Entry(reply_row)
+        reply_entry.pack(side="left", fill="x", expand=True)
+
+        def send_reply(event=None):
+            text = reply_entry.get().strip()
+            if not text:
+                return
+            try:
+                util.replySMS(number, text)
+            except Exception as error:
+                messagebox.showerror("Reply", "Reply failed: " + str(error), parent=chat)
+                return
+            reply_entry.delete(0, tk.END)
+            render()
+            refresh_list()
+
+        reply_entry.bind("<Return>", send_reply)
+        tk.Button(reply_row, text="Send", width=8, command=send_reply).pack(side="left", padx=(6, 0))
+
+        def close():
+            chat_windows.pop(number, None)
+            chat.destroy()
+
+        chat.protocol("WM_DELETE_WINDOW", close)
+        chat_windows[number] = (chat, render)
+        render()
+        refresh_list()
+        reply_entry.focus_set()
+
+    # ---------- Send ----------
     def send_sms():
+        number = phone_entry.get()
         try:
-            util.sendSMS(phone_entry.get(), message_entry.get())
+            util.sendSMS(number, message_entry.get())
         except Exception as error:
             messagebox.showerror("SMS", "SMS failed: " + str(error), parent=win)
             return
-        messagebox.showinfo("SMS", "SMS sent to " + phone_entry.get(), parent=win)
+        messagebox.showinfo("SMS", "SMS sent to " + number, parent=win)
         message_entry.delete(0, tk.END)
-        refresh()
+        refresh_list()
+        refresh_open_chats()
 
-    def reply_sms():
-        selected = history_list.curselection()
-        if not selected:
-            messagebox.showwarning("Reply", "Select a message from the list first.", parent=win)
+    # ---------- Receive (TextBee) ----------
+    def schedule_next():
+        if not state["alive"]:
             return
-        number = rows[selected[0]][2]
-        text = simpledialog.askstring("Reply", "Reply to " + number + ":", parent=win)
-        if not text:
-            return
-        try:
-            util.replySMS(number, text)
-        except Exception as error:
-            messagebox.showerror("Reply", "Reply failed: " + str(error), parent=win)
-            return
-        messagebox.showinfo("Reply", "Reply sent to " + number, parent=win)
-        refresh()
+        if state["timer"]:
+            win.after_cancel(state["timer"])
+        state["timer"] = win.after(SMS_REFRESH_MS, lambda: start_sync(False))
 
-    button_row = tk.Frame(win)
-    button_row.pack(pady=8)
-    tk.Button(button_row, text="Send", width=12, command=send_sms).pack(side="left", padx=4)
-    tk.Button(button_row, text="Reply", width=12, command=reply_sms).pack(side="left", padx=4)
+    def start_sync(manual):
+        if not state["alive"] or state["syncing"]:
+            return
+        if not util.supportsReplies():
+            status_label.config(text='Replies need SMS_PROVIDER = "textbee" in config.py')
+            if manual:
+                messagebox.showinfo("Replies", 'Receiving replies works with TextBee only.\n'
+                                    'Set SMS_PROVIDER = "textbee" in config.py.', parent=win)
+            return
 
-    refresh()
+        state["syncing"] = True
+        status_label.config(text="Checking for replies...")
+        result = {}
+
+        def work():
+            try:
+                result["new"] = util.syncReceivedSMS()
+            except Exception as error:
+                result["error"] = str(error)
+
+        worker = threading.Thread(target=work, daemon=True)
+        worker.start()
+
+        def wait():
+            if not state["alive"]:
+                return
+            if worker.is_alive():
+                win.after(200, wait)
+                return
+            state["syncing"] = False
+            if "error" in result:
+                status_label.config(text="Could not check replies: " + result["error"][:55])
+                if manual:
+                    messagebox.showerror("Replies", result["error"], parent=win)
+            else:
+                status_label.config(text="Last checked " + datetime.now().strftime("%I:%M:%S %p"))
+                refresh_list()
+                refresh_open_chats()
+            schedule_next()
+
+        win.after(200, wait)
+
+    def on_destroy(event):
+        if event.widget is win:
+            state["alive"] = False
+
+    win.bind("<Destroy>", on_destroy)
+
+    refresh_list()
+    start_sync(False)
 
 
 # 3B.2 EMAIL (Send at Receive)
@@ -489,4 +683,3 @@ if __name__ == "__main__":
     app = MiniProjectApp(root)
     root.mainloop()
 
-# Name: Ginaline Lopez
